@@ -1,26 +1,20 @@
 package com.prarxbdha.jreview;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
-import org.springframework.stereotype.Component;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 
 /**
  * Turns console input into plain review strings. This is the only class that
  * knows the application has two input modes.
  */
-@Component
 public class ReviewInputParser {
 
     private static final int MAX_REVIEWS = 100;
 
-    private final ObjectMapper json;
-
-    public ReviewInputParser(ObjectMapper json) {
-        this.json = json;
-    }
+    private final ObjectMapper json = new ObjectMapper();
 
     /** Custom input: one typed review, trimmed and checked. */
     public String extract(String text) {
@@ -42,7 +36,7 @@ public class ReviewInputParser {
         JsonNode node;
         try {
             node = json.readTree(jsonInput);
-        } catch (JacksonException e) {
+        } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("That is not valid JSON.", e);
         }
 

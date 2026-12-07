@@ -6,11 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
-import tools.jackson.databind.ObjectMapper;
 
 class ReviewInputParserTest {
 
-    private final ReviewInputParser parser = new ReviewInputParser(new ObjectMapper());
+    private final ReviewInputParser parser = new ReviewInputParser();
 
     @Test
     void customTextIsTrimmedAndUsedDirectly() {

@@ -2,39 +2,41 @@ package com.prarxbdha.jreview;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import org.junit.jupiter.api.Test;
 
 class ModerationServiceTest {
 
-    private final OllamaClient ollama = mock(OllamaClient.class);
-    private final ModerationService service = new ModerationService(ollama);
+    /** A fake Ollama that always answers with the given label. No network needed. */
+    private static ModerationService serviceAnswering(String label) {
+        OllamaClient fake = new OllamaClient("http://unused", "unused") {
+            @Override
+            public String choose(String instructions, String review) {
+                return label;
+            }
+        };
+        return new ModerationService(fake);
+    }
 
     @Test
     void mapsToxicToToxic() {
-        when(ollama.choose(anyString(), anyString(), any())).thenReturn("TOXIC");
-        assertEquals(Verdict.TOXIC, service.moderate("You idiots deserve this."));
+        assertEquals(Verdict.TOXIC, serviceAnswering("TOXIC").moderate("You idiots deserve this."));
     }
 
     @Test
     void mapsPromotionToSpam() {
-        when(ollama.choose(anyString(), anyString(), any())).thenReturn("SPAM");
-        assertEquals(Verdict.SPAM, service.moderate("Click my affiliate link!"));
+        assertEquals(Verdict.SPAM, serviceAnswering("SPAM").moderate("Click my affiliate link!"));
     }
 
     @Test
     void negativeButGenuineReviewIsVerified() {
-        when(ollama.choose(anyString(), anyString(), any())).thenReturn("VERIFIED");
-        assertEquals(Verdict.VERIFIED, service.moderate("This broke after two days. Very disappointed."));
+        assertEquals(Verdict.VERIFIED,
+                serviceAnswering("VERIFIED").moderate("This broke after two days. Very disappointed."));
     }
 
     @Test
     void unknownLabelFailsInsteadOfBecomingVerified() {
-        when(ollama.choose(anyString(), anyString(), any())).thenReturn("BANANA");
-        assertThrows(IllegalArgumentException.class, () -> service.moderate("Unknown result"));
+        assertThrows(IllegalArgumentException.class,
+                () -> serviceAnswering("BANANA").moderate("Unknown result"));
     }
 }
