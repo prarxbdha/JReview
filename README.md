@@ -1,14 +1,14 @@
 # JReview
 
-JReview is a tiny Java console application that classifies e-commerce reviews with a **local Ollama model**. It returns one of three labels: `VERIFIED`, `SPAM`, or `TOXIC`.
+JReview is a small Java console application that classifies e-commerce reviews with a **local Ollama model** and **stores every result in MySQL**. Each review gets one of three labels: `VERIFIED`, `SPAM`, or `TOXIC`.
 
-It runs in the terminal. There is no browser page, no web server, no API key, and no database. After the model is downloaded once, classification works fully offline. The goal is that you can read the whole project in a few minutes and explain it out loud.
+It is plain Java: no Spring, no web server, no framework. Objects are created with `new` in `Main.java`, the database is reached with plain JDBC, and the whole project can be read in a few minutes.
 
 ---
 
 ## 1. What the project does
 
-Type a review, or paste several reviews as JSON. JReview asks a local Ollama model to pick one label per review.
+Type a review, or paste several reviews as JSON. JReview asks a local Ollama model to pick one label per review, prints it, and saves it to MySQL. You can list everything saved so far from the menu.
 
 | Label | Meaning | Example |
 |---|---|---|
@@ -21,101 +21,94 @@ Two important clarifications:
 1. **Negative reviews are not toxic or spam.** A real complaint is `VERIFIED`.
 2. **`VERIFIED` does not mean verified purchase.** It only means the comment reads as a genuine first-hand opinion.
 
-Out of scope for this first version: databases, authentication, queues, purchase verification, confidence scores, and model-written explanations.
-
 ---
 
-## 2. Why a local model
-
-JReview used to call a hosted decision API. It now runs a small instruction-tuned model through Ollama on your own machine.
-
-| Hosted API | Local Ollama |
-|---|---|
-| Needs an API key and account | No key, no account |
-| Sends review text off-machine | Text never leaves the machine |
-| Per-request cost and rate limits | Free after the one-time model download |
-| Requires internet at runtime | Works offline |
-
-The tradeoff is that your hardware sets the speed. A 3B–4B model is plenty for a three-way label and runs comfortably on a normal laptop.
-
----
-
-## 3. Architecture
+## 2. Architecture
 
 ```text
-          Terminal menu
-                │
-                ▼
-             ReviewCli
-     (1) Custom input / (2) JSON multiple inputs
-                │
-                ▼
-         ReviewInputParser
-     (turns input into plain strings)
-                │
-                ▼
-          ModerationService
-        (owns the moderation rules)
-                │
-                ▼
-           OllamaClient
-   (one /api/chat call per review)
-                │
-                ▼
-   Ollama daemon — http://localhost:11434
-   POST /api/chat  →  {"verdict":"TOXIC|SPAM|VERIFIED"}
+                 Main
+   (reads config.properties, creates every object with `new`)
+                  │
+                  ▼
+              ReviewCli  ── terminal menu: 1) custom  2) JSON  3) show saved
+          ┌───────┼──────────────────┐
+          ▼       ▼                  ▼
+ ReviewInputParser  ModerationService   ReviewRepository
+ (input → strings)  (the rules)         (plain JDBC SQL)
+                       │                  │
+                       ▼                  ▼
+                  OllamaClient         MySQL  — table `reviews`
+                  (HTTP + JSON)
+                       │
+                       ▼
+          Ollama — http://localhost:11434/api/chat
 ```
 
-The important idea: **each class has one job**.
+**Each class has one job:**
 
-- The CLI does no moderation; it only reads input and prints output.
-- The parser knows about the two input modes, but nothing about Ollama.
-- The service owns the rules, but does no terminal I/O.
-- The client knows HTTP and JSON, but not what the labels mean.
+- `ReviewCli` only reads input and prints output.
+- `ReviewInputParser` knows the two input modes, nothing about Ollama or SQL.
+- `ModerationService` owns the rules, but does no terminal I/O.
+- `OllamaClient` knows HTTP and JSON, but not what the labels mean.
+- `ReviewRepository` is the **only** class that writes SQL.
 
 ---
 
-## 4. Project structure
-
-### Main code
+## 3. Project structure
 
 | File | Job |
 |---|---|
-| `JReviewApplication.java` | Starts the app without a web server, then launches the CLI. |
-| `ReviewCli.java` | Shows the menu, reads both input modes, prints verdicts. |
-| `ReviewInputParser.java` | Validates input and turns it into one or more plain review strings. |
+| `Main.java` | Entry point. Loads config, creates the objects, makes sure the table exists, starts the menu. |
+| `ReviewCli.java` | Shows the menu, reads the input modes, prints verdicts, asks the repository to save/list. |
+| `ReviewInputParser.java` | Validates input and turns it into one or more review strings. |
 | `ModerationService.java` | Holds the moderation rules and converts the model’s label to `Verdict`. |
-| `OllamaClient.java` | Sends one constrained chat request to Ollama and returns the chosen label. |
-| `Verdict.java` | Defines the three allowed labels. |
+| `OllamaClient.java` | Sends one chat request to Ollama (Java’s built-in `HttpClient`) and returns the label. |
+| `ReviewRepository.java` | JDBC code: `CREATE TABLE`, `INSERT`, `SELECT`, `GROUP BY`. |
+| `SavedReview.java` | One row of the `reviews` table (a Java `record`). |
+| `Verdict.java` | The three allowed labels. |
+| `config.properties` | MySQL URL/user/password and Ollama URL/model. |
+| `schema.sql` | The database schema, for reference (the app creates it automatically). |
 
-### Tests
+---
 
-| File | What it proves |
+## 4. The database
+
+One database (`jreview`) with one table:
+
+```sql
+CREATE TABLE IF NOT EXISTS reviews (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    text       TEXT        NOT NULL,
+    verdict    VARCHAR(10) NOT NULL,  -- VERIFIED, SPAM or TOXIC
+    created_at TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+The SQL the app runs, all in `ReviewRepository`:
+
+| Method | SQL |
 |---|---|
-| `OllamaClientTest` | Sends the expected `/api/chat` request and parses the JSON answer. |
-| `ModerationServiceTest` | Maps all three labels correctly and rejects unknown labels. |
-| `ReviewInputParserTest` | Parses typed text and JSON arrays, and rejects invalid input. |
-| `ReviewCliTest` | Both menu modes print verdicts; errors stay friendly. |
-| `JReviewApplicationTests` | The Spring context starts without a web server. |
+| `createTableIfMissing()` | `CREATE TABLE IF NOT EXISTS reviews (...)` |
+| `save(text, verdict)` | `INSERT INTO reviews (text, verdict) VALUES (?, ?)` |
+| `findAll()` | `SELECT id, text, verdict, created_at FROM reviews ORDER BY id` |
+| `countByVerdict()` | `SELECT verdict, COUNT(*) AS total FROM reviews GROUP BY verdict` |
 
-### Config
+Every method follows the same JDBC pattern: open a `Connection` with `DriverManager`, run one `PreparedStatement`, and let try-with-resources close everything. The `?` placeholders mean review text is never pasted into SQL, which prevents SQL injection.
 
-| File | Job |
-|---|---|
-| `application.properties` | Non-secret config: Ollama URL, model name, temperature, context size. |
+You never have to create the database by hand: the JDBC URL contains `createDatabaseIfNotExist=true`, and `Main` runs `CREATE TABLE IF NOT EXISTS` on startup.
 
 ---
 
 ## 5. Request flow, step by step
 
-1. The app starts and shows a menu with options `1`, `2`, and `0`.
-2. In **Custom input** mode, you type one review. In **JSON multiple inputs** mode, you paste an array and finish with an empty line.
-3. `ReviewInputParser` validates the input and returns plain review string(s).
-4. `ModerationService` writes the moderation rules into a system prompt with three choices.
-5. `OllamaClient` posts one chat request to Ollama per review, with JSON output forced to a single `verdict` field.
-6. Ollama returns `{"verdict":"TOXIC"}` in `message.content`.
-7. `ModerationService` converts that string to `Verdict.TOXIC`.
-8. `ReviewCli` prints the verdict and a short fixed explanation. In JSON mode it also prints a results table and a summary count.
+1. `Main` loads `config.properties`, creates the objects, and creates the table if it is missing.
+2. The menu shows options `1`, `2`, `3`, and `0`.
+3. **Custom input:** you type one review. **JSON multiple inputs:** you paste an array and finish with an empty line.
+4. `ReviewInputParser` validates the input and returns plain review string(s).
+5. `ModerationService` sends the rules as a system prompt; `OllamaClient` posts one request per review.
+6. Ollama answers `{"verdict":"TOXIC"}`; `ModerationService` turns it into `Verdict.TOXIC`.
+7. `ReviewCli` prints the verdict, then `ReviewRepository.save(...)` inserts a row into MySQL.
+8. **Show saved reviews** runs `SELECT` and a `GROUP BY` count and prints them as a table.
 
 ---
 
@@ -127,130 +120,106 @@ The rule order is written directly into the system prompt sent to Ollama:
 2. **SPAM second** — promotions, affiliate links, giveaways, phishing, or fake content.
 3. **VERIFIED otherwise** — a genuine first-hand opinion.
 
-The prompt explicitly says:
+The prompt says: *“A negative review is still VERIFIED if it is a real experience.”*
 
-> A negative review is still VERIFIED if it is a real experience.
-
-Why this matters: “This product is terrible and broke immediately” is `VERIFIED`, not `TOXIC`. Deciding otherwise would punish honest criticism.
-
-Unknown labels do **not** become `VERIFIED`. The CLI reports that moderation is unavailable, so a bad model answer cannot silently approve content.
+Unknown labels do **not** become `VERIFIED`; the app shows an error and saves nothing, so a bad model answer cannot silently approve content.
 
 ---
 
 ## 7. The Ollama request
 
-`OllamaClient` builds this shape:
+`OllamaClient` sends `POST http://localhost:11434/api/chat` with:
 
 ```json
 {
-  "model": "qwen3.5:4b",
+  "model": "gemma4:12b",
   "messages": [
-    {
-      "role": "system",
-      "content": "Classify this e-commerce review. ...\n\nRules:\n- TOXIC: ...\n- SPAM: ...\n- VERIFIED: ..."
-    },
+    { "role": "system", "content": "Classify this e-commerce review. ... Rules: ..." },
     { "role": "user", "content": "This product broke after two days." }
   ],
   "stream": false,
   "think": false,
   "format": {
     "type": "object",
-    "properties": {
-      "verdict": { "type": "string", "enum": ["VERIFIED", "SPAM", "TOXIC"] }
-    },
+    "properties": { "verdict": { "type": "string", "enum": ["VERIFIED", "SPAM", "TOXIC"] } },
     "required": ["verdict"]
   },
   "options": { "temperature": 0, "num_ctx": 1024 }
 }
 ```
 
-It sends:
-
-```text
-POST http://localhost:11434/api/chat
-Content-Type: application/json
-```
-
-It reads only `message.content`, parses it as JSON, and takes `verdict`. The `format` schema and `temperature: 0` keep the answer short and repeatable; `think: false` avoids a long reasoning trace.
+The `format` schema forces the answer to one of the three labels, and `temperature: 0` makes it repeatable.
 
 ---
 
-## 8. Tech stack and why
+## 8. Tech stack
 
 | Choice | Why |
 |---|---|
-| Java 25 | Installed locally and current. |
-| Spring Boot 4.2.0 (non-web) | Gives us dependency injection and configuration with almost no boilerplate. |
-| Spring `RestClient` | One readable HTTP call to Ollama, no SDK dependency. |
-| Jackson `ObjectMapper` | Parses the JSON array typed into the console and the model’s answer. |
-| Ollama | Runs small open models locally with a simple HTTP API. |
-| JUnit + Mockito + MockRestServiceServer | Tests run locally without a model or network. |
-| Maven wrapper | Works even when Maven is not installed system-wide. |
-
-No Thymeleaf, no REST controllers, no JavaScript, and no cloud API key: the application is Java only.
-
----
-
-## 9. Recommended model
-
-**Download this one:**
-
-```bash
-ollama pull qwen3.5:4b
-```
-
-- About 3.3–4.0 GB, fits a 4 GB GPU with RAM overflow
-- Strong instruction-following, which matters for the “negative review is still VERIFIED” rule
-- Apache 2.0 license
-
-**If it feels slow:**
-
-```bash
-ollama pull qwen3.5:2b
-```
-
-About 2.7–3.1 GB, faster and fully in VRAM, slightly less reliable on edge cases. The first download needs internet; after that, JReview is offline. You can switch models at any time with `OLLAMA_MODEL=...` (see Configuration).
+| Java 17+ | Standard LTS version; uses `record`, text blocks, and switch expressions. |
+| JDBC + MySQL Connector/J | The standard, framework-free way for Java to talk to MySQL. |
+| MySQL 8 | Stores every classified review. |
+| `java.net.http.HttpClient` | Built into Java, so no HTTP library is needed. |
+| Jackson (`jackson-databind`) | Reads and writes JSON. |
+| Ollama | Runs a small model locally, with no API key. |
+| JUnit 5 | Unit tests, using small hand-written fakes instead of a real database or model. |
+| Maven wrapper (`mvnw`) | Builds the project even if Maven isn’t installed. |
 
 ---
 
-## 10. Run it locally
+## 9. Setup and run
 
-```bash
-ollama pull qwen3.5:4b
-./mvnw spring-boot:run
+### 1. Install and start MySQL
+
+Install MySQL Server 8 (on Windows, the MySQL Installer from dev.mysql.com works) and remember the `root` password you set.
+
+### 2. Tell JReview your MySQL password
+
+Either edit `src/main/resources/config.properties`:
+
+```properties
+db.password=your_mysql_password
 ```
 
-Ollama normally starts its daemon automatically. If it is not running:
+or set an environment variable (this keeps the password out of Git):
 
-```bash
-ollama serve
+```powershell
+$env:DB_PASSWORD = "your_mysql_password"
 ```
 
-You can also build a jar and run it directly:
+Any setting can be overridden this way: `db.url` → `DB_URL`, `ollama.model` → `OLLAMA_MODEL`, and so on.
+
+### 3. Pull the model
 
 ```bash
-./mvnw clean package
-java -jar target/JReview-0.0.1-SNAPSHOT.jar
+ollama pull gemma4:12b
 ```
 
-The app prints its menu in the terminal. **It does not open an HTTP port.**
+(`gemma4:12b` is about 8 GB. If it feels slow, pull a smaller model and set `ollama.model` / `OLLAMA_MODEL` to its name. `ollama list` shows what is installed.)
+
+### 4. Run
+
+```bash
+./mvnw compile exec:java
+```
+
+On Windows PowerShell, use `.\mvnw.cmd compile exec:java`.
+
+The database and table are created automatically on the first run.
 
 ---
 
-## 11. Console reference
-
-### Menu
+## 10. Console reference
 
 ```text
 1) Custom input
 2) JSON multiple inputs
+3) Show saved reviews
 0) Exit
 Choose an option:
 ```
 
 ### 1) Custom input
-
-Type one review at the prompt:
 
 ```text
 Choose an option: 1
@@ -258,17 +227,15 @@ Review text: Broke after two days. Very disappointed.
 
 Review:  Broke after two days. Very disappointed.
 Verdict: VERIFIED — genuine first-hand opinion (positive or negative)
+Saved to MySQL.
 ```
 
 ### 2) JSON multiple inputs
 
-Paste a JSON array of objects, each with a non-blank `text` field. Finish with an empty line:
+Paste a JSON array of objects with a non-blank `text` field (100 at most), then an empty line:
 
 ```text
 Choose an option: 2
-Paste a JSON array of objects with a text field, for example:
-[{"text":"Great product"},{"text":"Click my link!"}]
-Finish with an empty line.
 [
   {"text": "Great product"},
   {"text": "Click my link!"},
@@ -281,125 +248,74 @@ Finish with an empty line.
 3    TOXIC      Anyone who bought this is an idiot.
 
 Summary: 3 review(s) — VERIFIED 1, SPAM 1, TOXIC 1
+Saved 3 review(s) to MySQL.
 ```
 
-Rules for this mode:
+### 3) Show saved reviews
 
-- The input must be a JSON **array**, not a single object.
-- Every item must be an object with a non-blank string `text`.
-- At most 100 reviews per batch.
-- Each review is one Ollama call, so large batches take longer.
+```text
+Choose an option: 3
+
+ID    VERDICT    SAVED AT            REVIEW
+1     VERIFIED   2026-12-07 10:15:02 Broke after two days. Very disappointed.
+2     VERIFIED   2026-12-07 10:16:40 Great product
+3     SPAM       2026-12-07 10:16:41 Click my link!
+4     TOXIC      2026-12-07 10:16:42 Anyone who bought this is an idiot.
+
+Totals in MySQL: VERIFIED 2, SPAM 1, TOXIC 1
+```
+
+You can also check the data directly in the MySQL shell:
+
+```sql
+USE jreview;
+SELECT * FROM reviews;
+SELECT verdict, COUNT(*) FROM reviews GROUP BY verdict;
+```
 
 ### Errors
 
 ```text
 Error: Review text must not be blank.
 Error: That is not valid JSON.
-Error: JSON must be a non-empty array of objects with a "text" field.
 Ollama is unavailable. Is 'ollama serve' running with the model pulled?
+Database error: ...
+Cannot connect to MySQL: ...   (on startup)
 ```
 
 Bad input returns you to the menu; it never ends the app.
 
 ---
 
-## 12. Configuration
-
-Defined in `src/main/resources/application.properties`:
-
-| Property | Default | Purpose |
-|---|---|---|
-| `ollama.base-url` | `http://localhost:11434` | Local Ollama daemon URL. |
-| `ollama.model` | `qwen3.5:4b` | Model tag used for classification. |
-| `ollama.temperature` | `0` | Keeps answers deterministic. |
-| `ollama.num-ctx` | `1024` | Small context window for short reviews. |
-
-Override without editing files using environment variables:
-
-```bash
-OLLAMA_MODEL=qwen3.5:2b ./mvnw spring-boot:run
-OLLAMA_BASE_URL=http://localhost:11434 ./mvnw spring-boot:run
-```
-
-There is no secret to configure.
-
----
-
-## 13. Testing
-
-Run:
+## 11. Testing
 
 ```bash
 ./mvnw clean verify
 ```
 
-What is tested:
+Tests use small **fake** classes: an `OllamaClient` that always returns a fixed label, and a `ReviewRepository` that keeps rows in a Java `List`. That means tests need **neither Ollama nor MySQL**.
 
-- The Ollama client sends the expected path, model, JSON schema, and non-streaming flags.
-- A canned Ollama answer is parsed correctly; malformed answers are rejected.
-- `TOXIC`, `SPAM`, and `VERIFIED` map to the enum.
-- An unknown label throws an exception.
-- Typed text and JSON arrays are parsed; blank, malformed, oversized, and missing-field input is rejected.
-- Both CLI modes print verdicts and show friendly errors.
-- The Spring context starts without a web server.
-
-No real model call happens in tests, so no Ollama daemon is required.
+| Test | What it proves |
+|---|---|
+| `OllamaClientTest` | The request JSON has the model, schema, and flags; answers are parsed; malformed answers are rejected. |
+| `ModerationServiceTest` | All three labels map correctly; unknown labels are rejected. |
+| `ReviewInputParserTest` | Typed text and JSON arrays are parsed; bad input is rejected. |
+| `ReviewCliTest` | Each menu option works, results are saved, the saved list is shown, and Ollama/database errors stay friendly. |
 
 ---
 
-## 14. Offline and privacy
+## 12. Explain this project in 5 minutes
 
-- Once the model is pulled, JReview makes **no internet calls**.
-- Review text is sent only to `localhost:11434`; it never leaves the machine.
-- There is no API key, account, bill, or rate limit.
-- Generation is local, so speed depends on your CPU/GPU; the first call also loads the model into memory.
+> “JReview is a plain Java console app with no framework. `Main` reads a properties file and wires the objects together with `new`. The menu has three options: classify one typed review, classify a JSON array of reviews, or show what’s saved. The parser turns input into plain strings. The moderation service holds the rules — toxic first, spam second, verified otherwise — and the Ollama client sends one local HTTP request per review, with a JSON schema that forces one of three labels. Every result is inserted into a MySQL table through JDBC with a `PreparedStatement`, and option 3 reads it back with `SELECT` and a `GROUP BY` count. Tests use fake classes, so they need neither the model nor the database.”
 
 ---
 
-## 15. Security notes
-
-- No credentials exist in code, config, or the environment.
-- Ollama listens on localhost by default; do not expose it to an untrusted network.
-- Review text stays on the machine, which makes local moderation suitable for sensitive content.
-- For production, add authentication and abuse protection before exposing this to untrusted users.
-
----
-
-## 16. Limitations
-
-This first version does not:
-
-- verify purchases or orders;
-- store reviews;
-- provide model-written explanations;
-- handle multiple languages explicitly;
-- provide a human review queue;
-- add confidence thresholds;
-- call Ollama concurrently for a batch (reviews are classified one after another).
-
-Possible next steps:
-
-1. Add a confidence signal by asking the model for a score alongside the label.
-2. Send low-confidence reviews to human review.
-3. Parallelize batch calls if throughput matters.
-4. Add structured logging without storing review text.
-5. Add a GitHub Actions workflow running `./mvnw -B verify`.
-
----
-
-## 17. Explain this project in 5 minutes
-
-> “JReview is a Java console app with one terminal menu and two input modes. Custom input takes one review typed at the prompt; JSON multiple inputs takes an array of objects with a `text` field, finished with an empty line. `ReviewInputParser` turns both into plain strings, so the rest of the flow is shared. The service owns the moderation rules: toxic first, spam second, verified otherwise. A negative but genuine review is still verified. The client makes one local call to Ollama per review, with a JSON schema that forces the answer to one of three labels, and we print that label with a short fixed explanation. There is no API key and no data leaves the machine. Tests stub Ollama, so CI needs no model or network.”
-
----
-
-## 18. Troubleshooting
+## 13. Troubleshooting
 
 | Problem | Likely cause | Fix |
 |---|---|---|
-| “Ollama is unavailable” | Daemon is not running | Run `ollama serve` in another terminal. |
-| Model-not-found error | Model not pulled | Run `ollama pull qwen3.5:4b` (or your configured `OLLAMA_MODEL`). |
-| Classification is slow | Model too large for the GPU, or first load | Try `OLLAMA_MODEL=qwen3.5:2b`; the first call loads the model. |
-| Bad input shows an error | Validation worked as intended | Enter non-empty text or use `[{"text":"Your review"}]`. |
-| Unknown label shows an error | Model returned an unexpected value | Check the prompt/model; JReview refuses to guess. |
-| Tests fail before reaching Ollama | Java or Maven wrapper issue | Use Java 25 and run `./mvnw clean verify`. |
+| “Cannot connect to MySQL: Communications link failure” | MySQL is not running | Start the MySQL service (Windows: Services → MySQL80). |
+| “Access denied for user 'root'” | Wrong password | Set `db.password` or `DB_PASSWORD`. |
+| “Ollama is unavailable” | Ollama daemon is not running | Run `ollama serve` in another terminal. |
+| Model-not-found error | Model not pulled | `ollama pull gemma4:12b`. |
+| Classification is slow | Model too big for the GPU, or first load | Pull a smaller model and set `ollama.model` to it. |

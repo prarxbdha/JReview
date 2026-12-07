@@ -1,44 +1,58 @@
 package com.prarxbdha.jreview;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Map;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
-import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 
 /**
- * The only class that talks to Ollama. It asks a local model for one label and
- * returns that label as a plain string. No API key and no network egress.
+ * The only class that talks to Ollama. It sends one review to a local model
+ * and returns the label the model picked, as a plain string.
+ * Uses Java's built-in HttpClient, so no extra HTTP library is needed.
  */
-@Component
 public class OllamaClient {
 
-    private final RestClient http;
-    private final ObjectMapper json;
+    private final ObjectMapper json = new ObjectMapper();
+    private final String baseUrl;
     private final String model;
-    private final double temperature;
-    private final int numCtx;
 
-    public OllamaClient(
-            RestClient.Builder builder,
-            ObjectMapper json,
-            @Value("${ollama.base-url}") String baseUrl,
-            @Value("${ollama.model}") String model,
-            @Value("${ollama.temperature:0}") double temperature,
-            @Value("${ollama.num-ctx:1024}") int numCtx) {
-        this.http = builder.baseUrl(baseUrl).build();
-        this.json = json;
+    public OllamaClient(String baseUrl, String model) {
+        this.baseUrl = baseUrl;
         this.model = model;
-        this.temperature = temperature;
-        this.numCtx = numCtx;
     }
 
-    /** One chat request with a fixed three-choice JSON answer. */
-    public String choose(String input, String instructions, Map<String, String> criteria) {
+    /** Sends one chat request and returns "VERIFIED", "SPAM" or "TOXIC". */
+    public String choose(String instructions, String review) {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/api/chat"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(buildRequestBody(instructions, review)))
+                .build();
+
+        HttpResponse<String> response;
+        try {
+            HttpClient http = HttpClient.newHttpClient();
+            response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (IOException | InterruptedException e) {
+            throw new IllegalStateException("Ollama is unavailable", e);
+        }
+        if (response.statusCode() != 200) {
+            throw new IllegalStateException("Ollama answered with HTTP " + response.statusCode());
+        }
+        return readVerdict(response.body());
+    }
+
+    /**
+     * The JSON we send. "format" forces the model to answer with exactly
+     * {"verdict": "VERIFIED" | "SPAM" | "TOXIC"}; temperature 0 keeps it repeatable.
+     */
+    String buildRequestBody(String instructions, String review) {
         Map<String, Object> format = Map.of(
                 "type", "object",
                 "properties", Map.of("verdict", Map.of(
@@ -46,51 +60,35 @@ public class OllamaClient {
                         "enum", List.of("VERIFIED", "SPAM", "TOXIC"))),
                 "required", List.of("verdict"));
 
-        Map<String, Object> options = Map.of(
-                "temperature", temperature,
-                "num_ctx", numCtx);
-
         Map<String, Object> body = Map.of(
                 "model", model,
                 "messages", List.of(
-                        Map.of("role", "system", "content", instructions + rules(criteria)),
-                        Map.of("role", "user", "content", input)),
+                        Map.of("role", "system", "content", instructions),
+                        Map.of("role", "user", "content", review)),
                 "stream", false,
                 "think", false,
                 "format", format,
-                "options", options);
-
-        JsonNode response = http.post()
-                .uri("/api/chat")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
-                .retrieve()
-                .body(JsonNode.class);
-
-        if (response == null) {
-            throw new IllegalArgumentException("Empty Ollama response");
-        }
-
-        String content = response.path("message").path("content").asText();
-        if (content.isBlank()) {
-            throw new IllegalArgumentException("Ollama returned an empty answer");
-        }
+                "options", Map.of("temperature", 0, "num_ctx", 1024));
 
         try {
-            String verdict = json.readTree(content).path("verdict").asText();
+            return json.writeValueAsString(body);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Ollama replies {"message":{"content":"{\"verdict\":\"SPAM\"}"}}; we dig out "SPAM". */
+    String readVerdict(String responseBody) {
+        try {
+            String content = json.readTree(responseBody).path("message").path("content").asText();
+            JsonNode answer = json.readTree(content);
+            String verdict = answer.path("verdict").asText();
             if (verdict.isBlank()) {
                 throw new IllegalArgumentException("Ollama answer has no verdict");
             }
             return verdict;
-        } catch (JacksonException e) {
+        } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("Ollama returned a malformed answer", e);
         }
-    }
-
-    private String rules(Map<String, String> criteria) {
-        StringBuilder text = new StringBuilder("\n\nRules:\n");
-        criteria.forEach((label, description) ->
-                text.append("- ").append(label).append(": ").append(description).append('\n'));
-        return text.toString();
     }
 }
